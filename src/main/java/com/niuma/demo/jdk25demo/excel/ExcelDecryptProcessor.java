@@ -10,7 +10,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -59,6 +58,7 @@ public class ExcelDecryptProcessor {
         BlockingQueue<RowData> writeQueue = new ArrayBlockingQueue<>(config.getQueueCapacity());
 
         // 3. 统计计数器
+        AtomicLong readCounter = new AtomicLong(0);
         AtomicLong totalRows = new AtomicLong(0);
         AtomicLong decryptSuccess = new AtomicLong(0);
         AtomicLong decryptFail = new AtomicLong(0);
@@ -70,9 +70,8 @@ public class ExcelDecryptProcessor {
         // 5. 启动 N 个解密消费者虚拟线程
         Thread[] consumers = new Thread[config.getConsumerCount()];
         for (int i = 0; i < consumers.length; i++) {
-            int consumerId = i;
             consumers[i] = Thread.startVirtualThread(() ->
-                    consumeDecrypt(decryptQueue, writeQueue, aes, decryptSuccess, decryptFail, consumerId));
+                    consumeDecrypt(decryptQueue, writeQueue, aes, decryptSuccess, decryptFail));
         }
 
         // 6. 主线程：EasyExcel 流式读取（SAX 模式，不加载全部数据到内存）
@@ -105,7 +104,7 @@ public class ExcelDecryptProcessor {
                     String points = rowData.get(2);
 
                     RowData row = new RowData(
-                            (int) totalRows.get() + 1,
+                            (int) readCounter.incrementAndGet(),
                             memberId,
                             encryptedPhone,
                             points
@@ -118,7 +117,7 @@ public class ExcelDecryptProcessor {
 
             @Override
             public void doAfterAllAnalysed(AnalysisContext context) {
-                log.info("Excel 读取完成，共 {} 行", totalRows.get());
+                log.info("Excel 读取完成，共 {} 行", readCounter.get());
             }
         }).sheet(0).doRead();
 
@@ -171,16 +170,14 @@ public class ExcelDecryptProcessor {
                                 BlockingQueue<RowData> writeQueue,
                                 AES aes,
                                 AtomicLong decryptSuccess,
-                                AtomicLong decryptFail,
-                                int consumerId) {
+                                AtomicLong decryptFail) {
         try {
             while (true) {
                 RowData row = decryptQueue.take();
                 if (row == POISON_PILL) {
-                    // 转发毒丸到写入队列（只需一个写入器，所以只转发一次）
-                    // 注意：每个消费者都会收到毒丸，但只有第一个消费者需要转发
-                    // 这里使用一个简单标记：如果毒丸已转发则跳过
-                    writeQueue.put(POISON_PILL);
+                    // 毒丸仅用于终止本消费者。
+                    // 终止信号由主线程在 join 所有消费者之后统一发送给写入队列，
+                    // 从而保证写入队列中的真实数据行都排在终止信号之前，写入器不会漏写。
                     return;
                 }
 
