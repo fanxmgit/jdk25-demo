@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Excel 解密处理器
@@ -63,9 +64,16 @@ public class ExcelDecryptProcessor {
         AtomicLong decryptSuccess = new AtomicLong(0);
         AtomicLong decryptFail = new AtomicLong(0);
 
-        // 4. 启动 CSV 写入器虚拟线程
-        Thread writerThread = Thread.startVirtualThread(() ->
-                writeCsv(config.getOutputFilePath(), writeQueue, totalRows));
+        // 4. 启动 CSV 写入器虚拟线程（捕获写入错误，防止管道死锁）
+        AtomicReference<Throwable> writerError = new AtomicReference<>();
+        Thread writerThread = Thread.startVirtualThread(() -> {
+            try {
+                writeCsv(config.getOutputFilePath(), writeQueue, totalRows);
+            } catch (Throwable t) {
+                writerError.set(t);
+                log.error("CSV 写入线程异常终止", t);
+            }
+        });
 
         // 5. 启动 N 个解密消费者虚拟线程
         Thread[] consumers = new Thread[config.getConsumerCount()];
@@ -153,6 +161,12 @@ public class ExcelDecryptProcessor {
             Thread.currentThread().interrupt();
         }
 
+        // 检查写入器是否发生异常
+        Throwable writeError = writerError.get();
+        if (writeError != null) {
+            throw new RuntimeException("CSV 写入失败，任务终止: " + writeError.getMessage(), writeError);
+        }
+
         // 11. 统计信息
         long elapsed = System.currentTimeMillis() - startTime;
         log.info("=== 解密完成 ===");
@@ -238,7 +252,7 @@ public class ExcelDecryptProcessor {
                 }
             }
         } catch (IOException e) {
-            log.error("CSV 写入失败: {}", e.getMessage(), e);
+            // 异常由外层虚拟线程的 catch 捕获并记录到 writerError，不会导致管道死锁
             throw new RuntimeException("CSV 写入失败", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
