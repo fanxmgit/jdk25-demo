@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -64,14 +65,22 @@ public class ExcelDecryptProcessor {
         AtomicLong decryptSuccess = new AtomicLong(0);
         AtomicLong decryptFail = new AtomicLong(0);
 
-        // 4. 启动 CSV 写入器虚拟线程（捕获写入错误，防止管道死锁）
+        // 写入器错误状态（所有线程共享，用于在写入器崩溃时中止管道）
         AtomicReference<Throwable> writerError = new AtomicReference<>();
+
+        // 4. 启动 CSV 写入器虚拟线程
         Thread writerThread = Thread.startVirtualThread(() -> {
             try {
                 writeCsv(config.getOutputFilePath(), writeQueue, totalRows);
             } catch (Throwable t) {
                 writerError.set(t);
                 log.error("CSV 写入线程异常终止", t);
+                // 写入器死亡后，向写队列放入毒丸，唤醒阻塞在 writeQueue.put() 上的消费者
+                try {
+                    writeQueue.offer(POISON_PILL, 1, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
             }
         });
 
@@ -79,7 +88,7 @@ public class ExcelDecryptProcessor {
         Thread[] consumers = new Thread[config.getConsumerCount()];
         for (int i = 0; i < consumers.length; i++) {
             consumers[i] = Thread.startVirtualThread(() ->
-                    consumeDecrypt(decryptQueue, writeQueue, aes, decryptSuccess, decryptFail));
+                    consumeDecrypt(decryptQueue, writeQueue, aes, decryptSuccess, decryptFail, writerError));
         }
 
         // 6. 主线程：EasyExcel 流式读取（SAX 模式，不加载全部数据到内存）
@@ -91,7 +100,6 @@ public class ExcelDecryptProcessor {
 
             @Override
             public void invokeHead(Map<Integer, ReadCellData<?>> headMap, AnalysisContext context) {
-                // 跳过表头行
                 headerProcessed = true;
             }
 
@@ -99,27 +107,35 @@ public class ExcelDecryptProcessor {
             public void invoke(Map<Integer, String> rowData, AnalysisContext context) {
                 if (!headerProcessed) {
                     headerProcessed = true;
-                    // 第一行可能是表头，检查第一列是否为中文
                     String firstCol = rowData.get(0);
                     if (firstCol != null && (firstCol.contains("会员") || firstCol.contains("ID"))) {
-                        return; // 跳过表头
+                        return;
                     }
                 }
-                try {
-                    // 提取数据
-                    String memberId = rowData.get(0);
-                    String encryptedPhone = rowData.get(1);
-                    String points = rowData.get(2);
+                String memberId = rowData.get(0);
+                String encryptedPhone = rowData.get(1);
+                String points = rowData.get(2);
 
-                    RowData row = new RowData(
-                            (int) readCounter.incrementAndGet(),
-                            memberId,
-                            encryptedPhone,
-                            points
-                    );
-                    decryptQueue.put(row); // 阻塞直到队列有空位
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+                RowData row = new RowData(
+                        (int) readCounter.incrementAndGet(),
+                        memberId,
+                        encryptedPhone,
+                        points
+                );
+                // 使用 offer 而非 put，定期检查写入器是否已崩溃
+                while (true) {
+                    try {
+                        if (decryptQueue.offer(row, 1, TimeUnit.SECONDS)) {
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    // 写入器已崩溃，停止读取
+                    if (writerError.get() != null) {
+                        return;
+                    }
                 }
             }
 
@@ -128,6 +144,12 @@ public class ExcelDecryptProcessor {
                 log.info("Excel 读取完成，共 {} 行", readCounter.get());
             }
         }).sheet(0).doRead();
+
+        // 如果写入器已崩溃，跳过正常关闭流程直接返回
+        if (writerError.get() != null) {
+            log.error("写入器已崩溃，跳过正常关闭流程");
+            throw new RuntimeException("CSV 写入失败，任务终止: " + writerError.get().getMessage(), writerError.get());
+        }
 
         // 7. 发送毒丸信号，通知消费者结束
         for (int i = 0; i < consumers.length; i++) {
@@ -179,19 +201,18 @@ public class ExcelDecryptProcessor {
 
     /**
      * 解密消费者：从队列取数据，解密后放入写入队列
+     * 写入器崩溃时通过 writerError 检测并退出，避免管道死锁
      */
     private void consumeDecrypt(BlockingQueue<RowData> decryptQueue,
                                 BlockingQueue<RowData> writeQueue,
                                 AES aes,
                                 AtomicLong decryptSuccess,
-                                AtomicLong decryptFail) {
+                                AtomicLong decryptFail,
+                                AtomicReference<Throwable> writerError) {
         try {
             while (true) {
                 RowData row = decryptQueue.take();
                 if (row == POISON_PILL) {
-                    // 毒丸仅用于终止本消费者。
-                    // 终止信号由主线程在 join 所有消费者之后统一发送给写入队列，
-                    // 从而保证写入队列中的真实数据行都排在终止信号之前，写入器不会漏写。
                     return;
                 }
 
@@ -205,7 +226,21 @@ public class ExcelDecryptProcessor {
                     decryptFail.incrementAndGet();
                 }
 
-                writeQueue.put(row);
+                // 使用 offer 而非 put，定期检查写入器是否已崩溃
+                while (true) {
+                    try {
+                        if (writeQueue.offer(row, 1, TimeUnit.SECONDS)) {
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (writerError.get() != null) {
+                        log.warn("检测到写入器崩溃，消费者退出");
+                        return;
+                    }
+                }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
