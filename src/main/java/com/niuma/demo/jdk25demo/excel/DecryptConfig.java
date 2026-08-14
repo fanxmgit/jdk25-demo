@@ -6,9 +6,6 @@ package com.niuma.demo.jdk25demo.excel;
  */
 public class DecryptConfig {
 
-    /** KMS 加密的密钥密文（从腾讯云 KMS 控制台获取） */
-    private String kmsSecretStr = "w7W64j2JPrHUySl8la1x6MKE5Orq6qAm/Mdw1nn6EU9219ZOTMqX5w5DXy8wdLtcLjYQ4OweN/jWMXmjwkA/pQ==-k-fKVP3WIlGpg8m9LMW4jEkQ==-k-yLnjqtz2eR4dmwWNj00Dl8xYGJOKOlIzbLwhBADdojLtma747iCqe21h12CHGEwohSRboypaccYYA3T09Uub2V4o6eA=";
-
     /** 输入 xlsx 文件路径 */
     private String inputFilePath = "D:\\WXWork\\1688855864462709\\Cache\\File\\2026-08\\口味王过期积分.xlsx";
 
@@ -23,6 +20,9 @@ public class DecryptConfig {
 
     /** 有界队列容量 */
     private int queueCapacity = 10000;
+
+    /** 是否跳过已解密的行（可重复读写） */
+    private boolean skipExisting = true;
 
     /** 输入文件扩展名（用于自动生成输出路径） */
     private static final String INPUT_EXTENSION = ".xlsx";
@@ -45,12 +45,13 @@ public class DecryptConfig {
     }
 
     // Getters
-    public String getKmsSecretStr() { return kmsSecretStr; }
+    public String getKmsSecretStr() { return PropUtils.getEnvOrThrow("secrect"); }
     public String getInputFilePath() { return inputFilePath; }
     public String getOutputFilePath() { return outputFilePath; }
     public int getPhoneColumnIndex() { return phoneColumnIndex; }
     public int getConsumerCount() { return consumerCount; }
     public int getQueueCapacity() { return queueCapacity; }
+    public boolean isSkipExisting() { return skipExisting; }
 
     // Builder-style setters
     public DecryptConfig setInputFilePath(String inputFilePath) {

@@ -10,12 +10,17 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 /**
  * Excel 解密处理器
@@ -91,9 +96,21 @@ public class ExcelDecryptProcessor {
                     consumeDecrypt(decryptQueue, writeQueue, aes, decryptSuccess, decryptFail, writerError));
         }
 
-        // 6. 主线程：EasyExcel 流式读取（SAX 模式，不加载全部数据到内存）
+        // 6. 加载已存在的输出 CSV 中的会员ID（用于可重复读写时跳过已处理的行）
+        Set<String> existingIds = new HashSet<>();
+        if (config.isSkipExisting()) {
+            File outputFile = new File(config.getOutputFilePath());
+            if (outputFile.exists()) {
+                log.info("检测到已有输出文件，加载已解密的会员ID...");
+                existingIds = loadExistingIds(config.getOutputFilePath());
+                log.info("已加载 {} 个已解密的会员ID，将跳过这些行", existingIds.size());
+            }
+        }
+
+        // 7. 主线程：EasyExcel 流式读取（SAX 模式，不加载全部数据到内存）
         log.info("开始读取 Excel 文件: {}", config.getInputFilePath());
         long startTime = System.currentTimeMillis();
+        Set<String> skipSet = existingIds; // 可在 lambda 中引用的 final 变量
 
         EasyExcel.read(inputFile, new ReadListener<Map<Integer, String>>() {
             private boolean headerProcessed = false;
@@ -115,6 +132,12 @@ public class ExcelDecryptProcessor {
                 String memberId = rowData.get(0);
                 String encryptedPhone = rowData.get(1);
                 String points = rowData.get(2);
+
+                // 如果该会员ID已存在输出文件中，跳过（可重复读写）
+                if (skipSet.contains(memberId)) {
+                    log.debug("跳过已处理的行: {}", memberId);
+                    return;
+                }
 
                 RowData row = new RowData(
                         (int) readCounter.incrementAndGet(),
@@ -305,5 +328,38 @@ public class ExcelDecryptProcessor {
             return "\"" + value.replace("\"", "\"\"") + "\"";
         }
         return value;
+    }
+
+    /**
+     * 从已有输出 CSV 中加载已解密的会员ID
+     * 用于可重复读写时跳过已处理的行
+     */
+    private Set<String> loadExistingIds(String outputPath) {
+        try (BufferedReader reader = Files.newBufferedReader(Paths.get(outputPath), StandardCharsets.UTF_8)) {
+            // 跳过第一行表头
+            String header = reader.readLine();
+            if (header == null) {
+                return new HashSet<>();
+            }
+            return reader.lines()
+                    .map(line -> {
+                        // CSV 解析：取第一列（会员ID），处理引号包裹的情况
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty()) return "";
+                        if (trimmed.startsWith("\"")) {
+                            int end = trimmed.indexOf('"', 1);
+                            if (end > 0) {
+                                return trimmed.substring(1, end).replace("\"\"", "\"");
+                            }
+                        }
+                        int comma = trimmed.indexOf(',');
+                        return comma > 0 ? trimmed.substring(0, comma) : trimmed;
+                    })
+                    .filter(id -> !id.isEmpty())
+                    .collect(Collectors.toSet());
+        } catch (IOException e) {
+            log.warn("读取已有输出文件失败，将从头开始处理: {}", e.getMessage());
+            return new HashSet<>();
+        }
     }
 }
