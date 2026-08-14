@@ -1,0 +1,10 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: jdk25demo
+
+# Excel 解密任务开关（默认关闭，不干扰正常应用启动）
+excel-decrypt:
+  enabled: false
