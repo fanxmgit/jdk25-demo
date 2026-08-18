@@ -7,7 +7,7 @@ package com.niuma.demo.jdk25demo.excel;
 public class DecryptConfig {
 
     /** 输入 xlsx 文件路径 */
-    private String inputFilePath = "C:\\Users\\fanxiaoming\\Desktop\\temp\\和成天下8月1号过期积分手机号.csv";
+    private String inputFilePath = "C:\\Users\\sdfs\\Desktop\\temp\\过期积分.csv";
 
     /** 输出 xlsx 文件路径（自动生成，可覆盖） */
     private String outputFilePath;
