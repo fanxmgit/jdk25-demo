@@ -7,4 +7,4 @@ spring:
 
 # Excel 解密任务开关（默认关闭，不干扰正常应用启动）
 excel-decrypt:
-  enabled: false
+  enabled: true

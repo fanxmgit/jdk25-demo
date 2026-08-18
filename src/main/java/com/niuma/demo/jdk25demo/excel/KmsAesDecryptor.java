@@ -26,8 +26,8 @@ public class KmsAesDecryptor {
     // 运行前需设置：
     //   export TENCENT_SECRET_ID="<your-secret-id>"
     //   export TENCENT_SECRET_KEY="<your-secret-key>"
-    private static final String SECRET_ID = getEnvOrThrow("TENCENT_SECRET_ID");
-    private static final String SECRET_KEY = getEnvOrThrow("TENCENT_SECRET_KEY");
+    private static final String SECRET_ID = PropUtils.getEnvOrThrow("TENCENT_SECRET_ID");
+    private static final String SECRET_KEY = PropUtils.getEnvOrThrow("TENCENT_SECRET_KEY");
 
     private final KmsClient kmsClient;
 
@@ -84,15 +84,5 @@ public class KmsAesDecryptor {
         }
     }
 
-    /**
-     * 从环境变量读取值，缺失则抛出异常
-     */
-    private static String getEnvOrThrow(String name) {
-        String value = System.getenv(name);
-        if (value == null || value.isEmpty()) {
-            throw new IllegalArgumentException("环境变量未设置: " + name
-                    + "。请设置此环境变量后再运行解密任务。");
-        }
-        return value;
-    }
+
 }

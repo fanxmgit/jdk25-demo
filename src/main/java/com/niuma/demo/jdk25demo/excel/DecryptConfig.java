@@ -7,9 +7,9 @@ package com.niuma.demo.jdk25demo.excel;
 public class DecryptConfig {
 
     /** 输入 xlsx 文件路径 */
-    private String inputFilePath = "D:\\WXWork\\1688855864462709\\Cache\\File\\2026-08\\口味王过期积分.xlsx";
+    private String inputFilePath = "C:\\Users\\fanxiaoming\\Desktop\\temp\\和成天下8月1号过期积分手机号.csv";
 
-    /** 输出 CSV 文件路径（自动生成，可覆盖） */
+    /** 输出 xlsx 文件路径（自动生成，可覆盖） */
     private String outputFilePath;
 
     /** 电话列索引（0-based） */
@@ -24,20 +24,18 @@ public class DecryptConfig {
     /** 是否跳过已解密的行（可重复读写） */
     private boolean skipExisting = true;
 
-    /** 输入文件扩展名（用于自动生成输出路径） */
-    private static final String INPUT_EXTENSION = ".xlsx";
-    private static final String OUTPUT_EXTENSION = "_解密.csv";
+    private static final String OUTPUT_EXTENSION = "_解密.xlsx";
 
     public DecryptConfig() {
-        // 自动生成输出路径：将输入文件扩展名替换为 _解密.csv
+        // 自动生成输出路径：将输入文件扩展名替换为 _解密.xlsx
         this.outputFilePath = generateOutputPath(inputFilePath);
     }
 
     private static String generateOutputPath(String inputPath) {
         if (inputPath == null || inputPath.isEmpty()) {
-            return "output.csv";
+            return "output.xlsx";
         }
-        int extIndex = inputPath.lastIndexOf(INPUT_EXTENSION);
+        int extIndex = inputPath.lastIndexOf('.');
         if (extIndex != -1) {
             return inputPath.substring(0, extIndex) + OUTPUT_EXTENSION;
         }

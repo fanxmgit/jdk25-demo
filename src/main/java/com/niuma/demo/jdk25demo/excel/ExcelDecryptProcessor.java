@@ -2,17 +2,25 @@ package com.niuma.demo.jdk25demo.excel;
 
 import cn.hutool.crypto.symmetric.AES;
 import com.alibaba.excel.EasyExcel;
+import com.alibaba.excel.ExcelWriter;
 import com.alibaba.excel.context.AnalysisContext;
 import com.alibaba.excel.read.listener.ReadListener;
 import com.alibaba.excel.metadata.data.ReadCellData;
+import com.alibaba.excel.write.metadata.WriteSheet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.*;
-import java.nio.charset.StandardCharsets;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -27,7 +35,7 @@ import java.util.stream.Collectors;
  * 使用虚拟线程实现生产者-消费者管道
  * 生产者：EasyExcel SAX 读取
  * 消费者：虚拟线程池执行 AES 解密
- * 写入器：单虚拟线程写 CSV
+ * 写入器：单虚拟线程写 XLSX（字符串单元格，避免 Excel 打开时长数字变科学计数法）
  */
 public class ExcelDecryptProcessor {
 
@@ -36,8 +44,22 @@ public class ExcelDecryptProcessor {
     /** 毒丸信号：通知消费者和写入器结束 */
     private static final RowData POISON_PILL = new RowData(-1, null, null, null);
 
-    /** 表头行 */
-    private static final String[] HEADERS = {"会员ID", "电话", "口味王过期积分", "手机号"};
+    /** 表头行（不含加密手机号，输出仅保留：会员ID、积分、解密后的手机号） */
+    private static final String[] HEADERS = {"会员ID", "和成过期积分", "手机号"};
+
+    /** EasyExcel 表头定义（外层为列，内层为该列的表头行，这里 4 列各 1 行） */
+    private static final List<List<String>> HEAD = Arrays.stream(HEADERS)
+            .map(Collections::singletonList)
+            .collect(Collectors.toList());
+
+    /** 写入目标 sheet（WriteSheet 只是参数持有者，可安全复用） */
+    private static final WriteSheet SHEET = EasyExcel.writerSheet(0, "Sheet1").build();
+
+    /** 每个输出 xlsx 分片文件的最大数据行数（不含表头），需小于 xlsx 单 sheet 上限 1,048,576 行 */
+    private static final long ROWS_PER_FILE = 1_000_000L;
+
+    /** 写入缓冲批次大小：攒一批再调用 EasyExcel 写入，减少调用开销 */
+    private static final int WRITE_BATCH_SIZE = 1000;
 
     private final KmsAesDecryptor decryptor;
 
@@ -73,13 +95,13 @@ public class ExcelDecryptProcessor {
         // 写入器错误状态（所有线程共享，用于在写入器崩溃时中止管道）
         AtomicReference<Throwable> writerError = new AtomicReference<>();
 
-        // 4. 启动 CSV 写入器虚拟线程
+        // 4. 启动 XLSX 写入器虚拟线程
         Thread writerThread = Thread.startVirtualThread(() -> {
             try {
-                writeCsv(config.getOutputFilePath(), writeQueue, totalRows);
+                writeXlsx(config.getOutputFilePath(), writeQueue, totalRows);
             } catch (Throwable t) {
                 writerError.set(t);
-                log.error("CSV 写入线程异常终止", t);
+                log.error("XLSX 写入线程异常终止", t);
                 // 写入器死亡后，向写队列放入毒丸，唤醒阻塞在 writeQueue.put() 上的消费者
                 try {
                     writeQueue.offer(POISON_PILL, 1, TimeUnit.SECONDS);
@@ -96,7 +118,7 @@ public class ExcelDecryptProcessor {
                     consumeDecrypt(decryptQueue, writeQueue, aes, decryptSuccess, decryptFail, writerError));
         }
 
-        // 6. 加载已存在的输出 CSV 中的会员ID（用于可重复读写时跳过已处理的行）
+        // 6. 加载已存在的输出 xlsx 中的会员ID（用于可重复读写时跳过已处理的行）
         Set<String> existingIds = new HashSet<>();
         if (config.isSkipExisting()) {
             File outputFile = new File(config.getOutputFilePath());
@@ -171,7 +193,7 @@ public class ExcelDecryptProcessor {
         // 如果写入器已崩溃，跳过正常关闭流程直接返回
         if (writerError.get() != null) {
             log.error("写入器已崩溃，跳过正常关闭流程");
-            throw new RuntimeException("CSV 写入失败，任务终止: " + writerError.get().getMessage(), writerError.get());
+            throw new RuntimeException("XLSX 写入失败，任务终止: " + writerError.get().getMessage(), writerError.get());
         }
 
         // 7. 发送毒丸信号，通知消费者结束
@@ -209,7 +231,7 @@ public class ExcelDecryptProcessor {
         // 检查写入器是否发生异常
         Throwable writeError = writerError.get();
         if (writeError != null) {
-            throw new RuntimeException("CSV 写入失败，任务终止: " + writeError.getMessage(), writeError);
+            throw new RuntimeException("XLSX 写入失败，任务终止: " + writeError.getMessage(), writeError);
         }
 
         // 11. 统计信息
@@ -219,7 +241,7 @@ public class ExcelDecryptProcessor {
         log.info("解密成功: {}", decryptSuccess.get());
         log.info("解密失败: {}", decryptFail.get());
         log.info("耗时: {} 秒", elapsed / 1000.0);
-        log.info("输出文件: {}", config.getOutputFilePath());
+        log.info("输出文件: {} (每 {} 行一个分片文件, 如 xxx_解密_1.xlsx)", config.getOutputFilePath(), ROWS_PER_FILE);
     }
 
     /**
@@ -271,95 +293,158 @@ public class ExcelDecryptProcessor {
     }
 
     /**
-     * CSV 写入器：从队列取数据，写入 CSV 文件
+     * XLSX 写入器：从队列取数据，通过 EasyExcel 写入 xlsx 文件
+     * 所有列均以字符串写入（文本单元格），避免 Excel 打开时长数字显示为科学计数法
+     * 每写满 ROWS_PER_FILE 行自动切换下一个分片文件（xlsx 单 sheet 上限 1,048,576 行）
      */
-    private void writeCsv(String outputPath, BlockingQueue<RowData> writeQueue, AtomicLong totalRows) {
-        // 使用 UTF-8 with BOM 编码，确保 Excel 直接打开时中文正常显示
-        try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
-                new FileOutputStream(outputPath), StandardCharsets.UTF_8))) {
-
-            // 写入 BOM
-            writer.write('﻿');
-
-            // 写入表头
-            writer.write(String.join(",", HEADERS));
-            writer.newLine();
-
-            // 逐行写入数据
+    private void writeXlsx(String outputPath, BlockingQueue<RowData> writeQueue, AtomicLong totalRows) {
+        int partNumber = 1;
+        long rowsInCurrentFile = 0;
+        ExcelWriter excelWriter = null;
+        List<List<String>> buffer = new ArrayList<>(WRITE_BATCH_SIZE);
+        try {
             while (true) {
                 RowData row = writeQueue.take();
                 if (row == POISON_PILL) {
-                    writer.flush();
-                    return;
+                    break;
                 }
 
-                // CSV 转义：如果字段包含逗号或引号，需要包裹
-                String line = String.format("%s,%s,%s,%s",
-                        escapeCsv(row.getMemberId()),
-                        escapeCsv(row.getEncryptedPhone()),
-                        escapeCsv(row.getPoints()),
-                        escapeCsv(row.getDecryptedPhone())
-                );
-                writer.write(line);
-                writer.newLine();
+                // 懒创建分片文件：首个数据行到达时才创建，避免生成仅有表头的空文件
+                if (excelWriter == null) {
+                    excelWriter = openXlsxWriter(partOutputPath(outputPath, partNumber));
+                    log.info("开始写入分片文件: {}", partOutputPath(outputPath, partNumber));
+                }
+
+                buffer.add(Arrays.asList(
+                        nvl(row.getMemberId()),
+                        nvl(row.getPoints()),
+                        nvl(row.getDecryptedPhone())
+                ));
+                rowsInCurrentFile++;
+
+                if (buffer.size() >= WRITE_BATCH_SIZE) {
+                    excelWriter.write(buffer, SHEET);
+                    buffer.clear();
+                }
 
                 long count = totalRows.incrementAndGet();
-                if (count % 100000 == 0) {
-                    writer.flush();
+                // 写满一个分片，关闭并切换下一个文件
+                if (rowsInCurrentFile >= ROWS_PER_FILE) {
+                    if (!buffer.isEmpty()) {
+                        excelWriter.write(buffer, SHEET);
+                        buffer.clear();
+                    }
+                    excelWriter.finish();
+                    excelWriter = null;
+                    log.info("分片文件 {} 已写满 {} 行，切换到下一个分片",
+                            partOutputPath(outputPath, partNumber), rowsInCurrentFile);
+                    partNumber++;
+                    rowsInCurrentFile = 0;
+                } else if (count % 10000 == 0) {
                     log.info("已写入 {} 行...", count);
                 }
             }
-        } catch (IOException e) {
-            // 异常由外层虚拟线程的 catch 捕获并记录到 writerError，不会导致管道死锁
-            throw new RuntimeException("CSV 写入失败", e);
+
+            // 收到毒丸，正常收尾
+            if (excelWriter != null) {
+                if (!buffer.isEmpty()) {
+                    excelWriter.write(buffer, SHEET);
+                    buffer.clear();
+                }
+                excelWriter.finish();
+                excelWriter = null;
+                log.info("写入完成，最后一个分片文件: {}", partOutputPath(outputPath, partNumber));
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            if (excelWriter != null) {
+                try {
+                    excelWriter.finish();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
     /**
-     * CSV 字段转义：如果包含逗号、引号或换行，用双引号包裹
+     * 生成第 N 个分片文件的路径
+     * 例：xxx_解密.xlsx → xxx_解密_1.xlsx, xxx_解密_2.xlsx ...
      */
-    private static String escapeCsv(String value) {
-        if (value == null) {
-            return "";
+    private static String partOutputPath(String baseOutputPath, int partNumber) {
+        int extIndex = baseOutputPath.lastIndexOf('.');
+        if (extIndex != -1) {
+            return baseOutputPath.substring(0, extIndex) + "_" + partNumber + baseOutputPath.substring(extIndex);
         }
-        if (value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")) {
-            return "\"" + value.replace("\"", "\"\"") + "\"";
-        }
-        return value;
+        return baseOutputPath + "_" + partNumber;
     }
 
     /**
-     * 从已有输出 CSV 中加载已解密的会员ID
+     * 打开一个新的分片文件写入器并写入表头
+     */
+    private static ExcelWriter openXlsxWriter(String partPath) {
+        return EasyExcel.write(partPath).head(HEAD).build();
+    }
+
+    /** null 转空字符串 */
+    private static String nvl(String value) {
+        return value == null ? "" : value;
+    }
+
+    /**
+     * 从已有输出文件中加载已解密的会员ID（扫描所有 xlsx 分片文件）
      * 用于可重复读写时跳过已处理的行
      */
     private Set<String> loadExistingIds(String outputPath) {
-        try (BufferedReader reader = Files.newBufferedReader(Paths.get(outputPath), StandardCharsets.UTF_8)) {
-            // 跳过第一行表头
-            String header = reader.readLine();
-            if (header == null) {
-                return new HashSet<>();
-            }
-            return reader.lines()
-                    .map(line -> {
-                        // CSV 解析：取第一列（会员ID），处理引号包裹的情况
-                        String trimmed = line.trim();
-                        if (trimmed.isEmpty()) return "";
-                        if (trimmed.startsWith("\"")) {
-                            int end = trimmed.indexOf('"', 1);
-                            if (end > 0) {
-                                return trimmed.substring(1, end).replace("\"\"", "\"");
-                            }
+        Set<String> ids = new HashSet<>();
+        for (Path file : collectOutputFiles(outputPath)) {
+            try {
+                EasyExcel.read(file.toFile(), new ReadListener<Map<Integer, String>>() {
+                    @Override
+                    public void invoke(Map<Integer, String> data, AnalysisContext context) {
+                        String id = data.get(0);
+                        if (id != null && !id.isEmpty()) {
+                            ids.add(id);
                         }
-                        int comma = trimmed.indexOf(',');
-                        return comma > 0 ? trimmed.substring(0, comma) : trimmed;
-                    })
-                    .filter(id -> !id.isEmpty())
-                    .collect(Collectors.toSet());
-        } catch (IOException e) {
-            log.warn("读取已有输出文件失败，将从头开始处理: {}", e.getMessage());
-            return new HashSet<>();
+                    }
+
+                    @Override
+                    public void doAfterAllAnalysed(AnalysisContext context) {
+                    }
+                }).headRowNumber(1).sheet(0).doRead();
+            } catch (Exception e) {
+                log.warn("读取已有输出文件失败，忽略该文件: {} ({})", file, e.getMessage());
+            }
         }
+        return ids;
+    }
+
+    /**
+     * 收集已有的输出文件：旧的单文件输出（xxx_解密.xlsx）+ 全部分片文件（xxx_解密_N.xlsx）
+     */
+    private static List<Path> collectOutputFiles(String outputPath) {
+        List<Path> files = new ArrayList<>();
+        Path base = Paths.get(outputPath);
+        Path dir = base.getParent() == null ? Paths.get(".") : base.getParent();
+        String baseName = base.getFileName().toString();
+
+        // 兼容旧的单文件输出
+        if (Files.exists(base)) {
+            files.add(base);
+        }
+
+        // 扫描分片文件
+        int extIndex = baseName.lastIndexOf('.');
+        String prefix = extIndex != -1 ? baseName.substring(0, extIndex) : baseName;
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, prefix + "_*.xlsx")) {
+            for (Path path : stream) {
+                if (!path.equals(base)) {
+                    files.add(path);
+                }
+            }
+        } catch (IOException e) {
+            log.warn("扫描分片文件失败: {}", e.getMessage());
+        }
+        return files;
     }
 }
